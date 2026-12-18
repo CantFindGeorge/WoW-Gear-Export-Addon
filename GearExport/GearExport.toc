@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Gear Export
+## Notes: Exports your gear, stats, level and professions as plain text. Type /gearexport or click the minimap button.
+## Author: You
+## Version: 1.0.0
+## SavedVariables: GearExportDB
+
+GearExport.lua
