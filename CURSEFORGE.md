@@ -13,7 +13,7 @@ Placeholders to replace: `YOUR_NAME_HERE` (author name) and `GITHUB_URL` (the re
 - [ ] **CurseForge account** created, and the Author Portal opened once: https://authors.curseforge.com
 - [ ] **Author name** chosen and filled in everywhere `YOUR_NAME_HERE` appears (README, this file, `## Author:` in `GearExport.toc`).
 - [ ] **Project name checked**: search CurseForge for "Gear Export". Duplicate names are rejected. Backups in section 2.
-- [ ] **v1.1.0 built** and passed the in-game checklist in PROGRESS.md section 7.
+- [ ] **v1.1.0 built** and passed the in-game checklist in CONTRIBUTING.md section 7.
 - [ ] **GitHub repo created** and `GITHUB_URL` filled in (it is the support link).
 - [ ] **Screenshots taken** (shot list in section 2).
 - [ ] **Zip made** that contains only the `GearExport` folder (section 3).
@@ -143,7 +143,7 @@ GearExport-v1.1.0.zip
     icon.tga
 ```
 
-**What stays out:** `art/`, `README.md`, `PROGRESS.md`, `CLAUDE.md`, `CURSEFORGE.md`, and anything else in the repo.
+**What stays out:** `art/`, `README.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `CURSEFORGE.md`, and anything else in the repo.
 
 **How to make it on Windows:**
 1. Right-click the `GearExport` folder (the folder itself, not the files inside it).

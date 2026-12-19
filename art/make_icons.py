@@ -92,4 +92,7 @@ render(svg("full", "#0e1118"), 400).save(f"{OUT}/GearExport-curseforge-avatar-40
 icon64 = render(small, 64)
 icon64.save(f"{OUT}/icon.tga")
 icon64.save(f"{OUT}/icon-64-preview.png")
+
+# Window background logo (512x512 TGA, transparent background)
+render(full, 512).save(f"{OUT}/logo.tga")
 print("done")

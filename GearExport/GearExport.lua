@@ -7,6 +7,94 @@ local ADDON_NAME = ...
 local GE = {}
 
 ------------------------------------------------------------
+-- Constants
+------------------------------------------------------------
+
+local GE_GAME_NAME = "World of Warcraft: Forever"
+
+local GE_BUDGET_TIERS = {
+    { name = "Zero",    pct = 0   },
+    { name = "Cheap",   pct = 5   },
+    { name = "Low",     pct = 15  },
+    { name = "Mid",     pct = 30  },
+    { name = "High",    pct = 50  },
+    { name = "Splurge", pct = 100 },
+}
+
+local GE_SOURCE_LABELS = {
+    { key = "quests",     label = "Quests" },
+    { key = "dungeons",   label = "Dungeons" },
+    { key = "crafting",   label = "My crafting" },
+    { key = "crafted",    label = "Crafted by others" },
+    { key = "worlddrops", label = "World drops / BoE" },
+    { key = "rep",        label = "Rep / vendors" },
+    { key = "pvp",        label = "PvP" },
+    { key = "raids",      label = "Raids" },
+}
+
+local GE_DEFAULTS = {
+    sources   = { quests=true, dungeons=true, crafting=true, crafted=true, worlddrops=true, rep=true, pvp=false, raids=false },
+    budget    = "Low",
+    lookahead = "Next 5 levels",
+    playstyle = "Solo",
+    notes     = "",
+}
+
+local GE_PROMPT = [[I'm playing {GAME_NAME} (Blizzard's 2026 "Classic Plus" game, game version {GAME_VERSION}). I want help finding gear upgrades for my character.
+
+My character export (gear, stats, talents and professions) is coming in my NEXT message. Please don't start yet; just reply that you're ready and wait for it.
+
+IMPORTANT: Forever has new zones, dungeons and items that may be newer than your training data (item IDs above 270000 are Forever-only). If you can search the web, look items up on Wowhead or another Forever database before recommending them. Never invent an item, its stats or where it comes from. If you can't verify something, ask me to check it on Wowhead and I'll tell you what it says.
+
+My preferences:
+- Gear sources I'm open to: {SOURCES}
+- Auction House budget: {BUDGET}
+- Look ahead: {LOOKAHEAD}
+- I usually play: {SOLO_OR_GROUP}
+- Current zone: {ZONE}
+- Notes: {NOTES}
+
+Once you have my export, here's what I'd like back:
+1. The best upgrades, ordered by how much they improve my character compared with the effort to get them.
+2. For each one: slot, item name, what it replaces, why it's better (the stat change), where to get it (quest name and who gives it, dungeon and boss, recipe, or rough AH price), and the level needed.
+3. Any slot where my current item is already fine; say so and skip it.
+4. Quick wins I can do right now in or near my current zone.
+5. Ask me questions only if something critical is missing; otherwise give your best recommendations.
+
+The stats in my export are unbuffed; any active buffs are listed separately.]]
+
+local GE_ABOUT = [[HOW TO USE GEAR EXPORT
+
+Step 1 - Open the Prompt tab and set your preferences.
+Step 2 - Click Select All, then press Ctrl+C. Paste into a new AI chat (Claude, ChatGPT, etc.). The AI will say it is ready and wait.
+Step 3 - Switch to the Export tab. Click Select All, Ctrl+C, and paste as your next message. The AI will analyze your gear and suggest upgrades.
+
+TIP: Remove your buffs before exporting for the most accurate stat numbers, then click Refresh.
+
+GEAR SOURCES
+Check the sources you are open to for gear upgrades. PvP and Raids are off by default since they are less relevant while leveling.
+
+AH BUDGET
+How much you are willing to spend per upgrade at the Auction House, as a percent of your current gold on hand.
+
+  Zero    - No Auction House purchases.
+  Cheap   - Up to 5% of your gold per upgrade.
+  Low     - Up to 15% per upgrade.
+  Mid     - Up to 30% per upgrade.
+  High    - Up to 50% per upgrade.
+  Splurge - Up to 100% (anything you can currently afford).
+
+LOOK AHEAD
+  Current level  - Only suggest upgrades for your current level.
+  Next 5 levels  - Include upgrades for the next 5 levels.
+  Next 10 levels - Plan up to 10 levels ahead.
+
+PLAY STYLE
+  Solo  - Questing, leveling and farming alone.
+  Duo   - Playing with one other person.
+  Group - Dungeons and grouped content (3 or more).]]
+
+------------------------------------------------------------
 -- Helpers
 ------------------------------------------------------------
 
@@ -26,7 +114,18 @@ local function StripColors(text)
     text = text:gsub("|T.-|t", "")      -- inline textures
     text = text:gsub("|A.-|a", "")      -- inline atlases
     text = text:gsub("|H.-|h(.-)|h", "%1") -- hyperlinks
+    -- WoW grammar escape: "54 |4Charge:Charges;" -> "54 Charges"
+    text = text:gsub("(%d+)(%s*)|4([^:]-):([^;]-);", function(n, sp, sing, plural)
+        return n .. sp .. (tonumber(n) == 1 and sing or plural)
+    end)
+    text = text:gsub("|4[^:]-:[^;]-;", "") -- remove any leftover |4 patterns
     return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function IsGrayColor(r, g, b)
+    if not (r and g and b) then return false end
+    return r < 0.6 and g < 0.6 and b < 0.6
+        and math.abs(r - g) < 0.15 and math.abs(g - b) < 0.15
 end
 
 local function Round(n, places)
@@ -54,6 +153,29 @@ local function GetItemInfoCompat(link)
 end
 
 ------------------------------------------------------------
+-- Active buff list
+------------------------------------------------------------
+
+function GE.GetBuffNames()
+    local names = {}
+    local i = 1
+    while true do
+        local name
+        if C_UnitAuras and C_UnitAuras.GetBuffDataByIndex then
+            local data = Safe(C_UnitAuras.GetBuffDataByIndex, "player", i)
+            name = data and data.name
+        end
+        if not name then
+            name = Safe(UnitBuff, "player", i)
+        end
+        if not name then break end
+        table.insert(names, name)
+        i = i + 1
+    end
+    return names
+end
+
+------------------------------------------------------------
 -- Character header
 ------------------------------------------------------------
 
@@ -71,8 +193,15 @@ local function BuildHeader(lines)
     table.insert(lines, "Level: " .. tostring(level))
     table.insert(lines, "Race: " .. race .. (sexText and (" (" .. sexText .. ")") or ""))
     table.insert(lines, "Class: " .. className)
+    local copper = Safe(GetMoney) or 0
+    local g = math.floor(copper / 10000)
+    local s = math.floor((copper % 10000) / 100)
+    local c = copper % 100
+    table.insert(lines, string.format("Gold: %dg %ds %dc", g, s, c))
     table.insert(lines, "Exported: " .. (Safe(date, "%Y-%m-%d %H:%M") or "unknown"))
-    table.insert(lines, "Note: Stats below include any active buffs.")
+    local buffNames = GE.GetBuffNames()
+    local buffText = #buffNames > 0 and table.concat(buffNames, ", ") or "none"
+    table.insert(lines, "Active buffs: " .. buffText)
     table.insert(lines, "")
 end
 
@@ -84,26 +213,26 @@ local PRIMARY_STATS = { "Strength", "Agility", "Stamina", "Intellect", "Spirit" 
 local SPELL_SCHOOLS = { [2] = "Holy", [3] = "Fire", [4] = "Nature", [5] = "Frost", [6] = "Shadow", [7] = "Arcane" }
 local RESISTANCES = { [2] = "Fire", [3] = "Nature", [4] = "Frost", [5] = "Shadow", [6] = "Arcane" }
 
--- Combat ratings: { global constant name, label }
-local RATINGS = {
-    { "CR_HIT_MELEE", "Hit Rating (melee)" },
-    { "CR_HIT_RANGED", "Hit Rating (ranged)" },
-    { "CR_HIT_SPELL", "Hit Rating (spell)" },
-    { "CR_CRIT_MELEE", "Crit Rating (melee)" },
-    { "CR_CRIT_RANGED", "Crit Rating (ranged)" },
-    { "CR_CRIT_SPELL", "Crit Rating (spell)" },
-    { "CR_HASTE_MELEE", "Haste Rating (melee)" },
-    { "CR_HASTE_RANGED", "Haste Rating (ranged)" },
-    { "CR_HASTE_SPELL", "Haste Rating (spell)" },
-    { "CR_EXPERTISE", "Expertise Rating" },
-    { "CR_DEFENSE_SKILL", "Defense Rating" },
-    { "CR_DODGE", "Dodge Rating" },
-    { "CR_PARRY", "Parry Rating" },
-    { "CR_BLOCK", "Block Rating" },
-    { "CR_RESILIENCE_CRIT_TAKEN", "Resilience" },
-    { "CR_MASTERY", "Mastery Rating" },
-    { "CR_VERSATILITY_DAMAGE_DONE", "Versatility Rating" },
+-- Hit/crit/haste ratings: show one line when melee/ranged/spell are equal, split when they differ
+local RATING_TRIPLES = {
+    { label = "Hit Rating",   melee = "CR_HIT_MELEE",   ranged = "CR_HIT_RANGED",   spell = "CR_HIT_SPELL" },
+    { label = "Crit Rating",  melee = "CR_CRIT_MELEE",  ranged = "CR_CRIT_RANGED",  spell = "CR_CRIT_SPELL" },
+    { label = "Haste Rating", melee = "CR_HASTE_MELEE", ranged = "CR_HASTE_RANGED", spell = "CR_HASTE_SPELL" },
 }
+-- Ratings that have only one value
+local RATING_SINGLES = {
+    { "CR_EXPERTISE",              "Expertise Rating" },
+    { "CR_DEFENSE_SKILL",          "Defense Rating" },
+    { "CR_DODGE",                  "Dodge Rating" },
+    { "CR_PARRY",                  "Parry Rating" },
+    { "CR_BLOCK",                  "Block Rating" },
+    { "CR_RESILIENCE_CRIT_TAKEN",  "Resilience" },
+    { "CR_MASTERY",                "Mastery Rating" },
+    { "CR_VERSATILITY_DAMAGE_DONE","Versatility Rating" },
+}
+
+-- Forward declaration; body is assigned after SLOTS below
+local SumGearStats
 
 local function AddStat(lines, label, value)
     if value ~= nil then
@@ -128,22 +257,38 @@ local function BuildStats(lines)
         if mana and mana > 0 then AddStat(lines, "Mana", mana) end
     end
 
-    -- Primary stats
+    -- Primary stats (unbuffed where possible)
+    local gearStats = SumGearStats()
     for i, statName in ipairs(PRIMARY_STATS) do
-        local base, total, posBuff, negBuff = Safe(UnitStat, "player", i)
+        local _, total, posBuff, negBuff = Safe(UnitStat, "player", i)
         if total then
-            local bonus = (posBuff or 0) + (negBuff or 0)
-            if bonus ~= 0 then
-                AddStat(lines, statName, string.format("%d (base %d, %+d from buffs)", total, total - bonus, bonus))
+            if gearStats then
+                local bonus = (posBuff or 0) + (negBuff or 0)
+                local gearSum = gearStats[i] or 0
+                -- naked_base = total - bonus (excludes gear, enchants, talents AND buffs)
+                local unbuffed = total - bonus + gearSum
+                if unbuffed > total then
+                    -- Parsing overcount; fall back to total
+                    AddStat(lines, statName, total)
+                elseif bonus > gearSum then
+                    AddStat(lines, statName, string.format("%d (%d with buffs)", unbuffed, total))
+                else
+                    AddStat(lines, statName, unbuffed)
+                end
             else
-                AddStat(lines, statName, total)
+                local bonus = (posBuff or 0) + (negBuff or 0)
+                if bonus ~= 0 then
+                    AddStat(lines, statName, string.format("%d (base %d, %+d from buffs)", total, total - bonus, bonus))
+                else
+                    AddStat(lines, statName, total)
+                end
             end
         end
     end
 
     -- Armor
     local _, effectiveArmor = Safe(UnitArmor, "player")
-    AddStat(lines, "Armor", effectiveArmor)
+    if effectiveArmor and effectiveArmor > 0 then AddStat(lines, "Armor", effectiveArmor) end
 
     -- Melee / ranged attack power
     local apBase, apPos, apNeg = Safe(UnitAttackPower, "player")
@@ -152,8 +297,10 @@ local function BuildStats(lines)
     if rapBase and rapBase > 0 then AddStat(lines, "Ranged Attack Power", rapBase + (rapPos or 0) + (rapNeg or 0)) end
 
     -- Melee / ranged numbers
-    AddStat(lines, "Melee Crit", Pct(Safe(GetCritChance)))
-    AddStat(lines, "Ranged Crit", Pct(Safe(GetRangedCritChance)))
+    local meleeCrit = Safe(GetCritChance)
+    if meleeCrit and meleeCrit > 0 then AddStat(lines, "Melee Crit", Pct(meleeCrit)) end
+    local rangedCrit = Safe(GetRangedCritChance)
+    if rangedCrit and rangedCrit > 0 then AddStat(lines, "Ranged Crit", Pct(rangedCrit)) end
     local hit = Safe(GetHitModifier)
     if hit then AddStat(lines, "Hit Bonus (non-rating)", Pct(hit)) end
     local speedMain, speedOff = Safe(UnitAttackSpeed, "player")
@@ -176,11 +323,16 @@ local function BuildStats(lines)
     -- Defense
     local defBase, defMod = Safe(UnitDefense, "player")
     if defBase and defBase > 0 then AddStat(lines, "Defense", defBase + (defMod or 0)) end
-    AddStat(lines, "Dodge", Pct(Safe(GetDodgeChance)))
-    AddStat(lines, "Parry", Pct(Safe(GetParryChance)))
-    AddStat(lines, "Block", Pct(Safe(GetBlockChance)))
-    local blockValue = Safe(GetShieldBlock)
-    if blockValue and blockValue > 0 then AddStat(lines, "Block Value", blockValue) end
+    local dodge = Safe(GetDodgeChance)
+    if dodge and dodge > 0 then AddStat(lines, "Dodge", Pct(dodge)) end
+    local parry = Safe(GetParryChance)
+    if parry and parry > 0 then AddStat(lines, "Parry", Pct(parry)) end
+    local blockChance = Safe(GetBlockChance)
+    if blockChance and blockChance > 0 then
+        AddStat(lines, "Block", Pct(blockChance))
+        local blockValue = Safe(GetShieldBlock)
+        if blockValue and blockValue > 0 then AddStat(lines, "Block Value", blockValue) end
+    end
 
     -- Spell numbers: report the highest school, list others only if they differ
     local bestDmg, bestCrit = nil, nil
@@ -191,8 +343,7 @@ local function BuildStats(lines)
         if d then dmgBySchool[schoolName] = d; if not bestDmg or d > bestDmg then bestDmg = d end end
         if c then critBySchool[schoolName] = c; if not bestCrit or c > bestCrit then bestCrit = c end end
     end
-    if bestDmg then
-        -- Generic spell damage is the lowest school; list schools with extra on top
+    if bestDmg and bestDmg > 0 then
         local minDmg = bestDmg
         for _, d in pairs(dmgBySchool) do if d < minDmg then minDmg = d end end
         local parts = {}
@@ -202,8 +353,9 @@ local function BuildStats(lines)
         end
         AddStat(lines, "Spell Damage", minDmg .. (#parts > 0 and (" (higher for: " .. table.concat(parts, ", ") .. ")") or ""))
     end
-    AddStat(lines, "Bonus Healing", Safe(GetSpellBonusHealing))
-    if bestCrit then AddStat(lines, "Spell Crit", Pct(bestCrit)) end
+    local healing = Safe(GetSpellBonusHealing)
+    if healing and healing > 0 then AddStat(lines, "Bonus Healing", healing) end
+    if bestCrit and bestCrit > 0 then AddStat(lines, "Spell Crit", Pct(bestCrit)) end
     local spellHit = Safe(GetSpellHitModifier)
     if spellHit then AddStat(lines, "Spell Hit Bonus (non-rating)", Pct(spellHit)) end
 
@@ -217,13 +369,39 @@ local function BuildStats(lines)
     local resParts = {}
     for i = 2, 6 do
         local _, total = Safe(UnitResistance, "player", i)
-        if total then table.insert(resParts, RESISTANCES[i] .. " " .. total) end
+        if total and total > 0 then table.insert(resParts, RESISTANCES[i] .. " " .. total) end
     end
     if #resParts > 0 then AddStat(lines, "Resistances", table.concat(resParts, ", ")) end
 
     -- Ratings from gear (only shown when above zero)
     local ratingLines = {}
-    for _, r in ipairs(RATINGS) do
+    local tripleSuffix = { " (melee)", " (ranged)", " (spell)" }
+    for _, grp in ipairs(RATING_TRIPLES) do
+        local vals, ids = {}, { _G[grp.melee], _G[grp.ranged], _G[grp.spell] }
+        for i, id in ipairs(ids) do
+            if id then
+                local r = Safe(GetCombatRating, id)
+                if r and r > 0 then vals[i] = r end
+            end
+        end
+        local vM, vR, vS = vals[1], vals[2], vals[3]
+        if vM or vR or vS then
+            if vM == vR and vR == vS and vM then
+                local bonus = Safe(GetCombatRatingBonus, ids[1])
+                local text = tostring(vM) .. (bonus and bonus > 0 and " (+" .. Pct(bonus) .. ")" or "")
+                table.insert(ratingLines, { grp.label, text })
+            else
+                for i, v in ipairs(vals) do
+                    if v then
+                        local bonus = Safe(GetCombatRatingBonus, ids[i])
+                        local text = tostring(v) .. (bonus and bonus > 0 and " (+" .. Pct(bonus) .. ")" or "")
+                        table.insert(ratingLines, { grp.label .. tripleSuffix[i], text })
+                    end
+                end
+            end
+        end
+    end
+    for _, r in ipairs(RATING_SINGLES) do
         local id = _G[r[1]]
         if id then
             local rating = Safe(GetCombatRating, id)
@@ -269,6 +447,54 @@ local function ShouldSkip(text)
         if text:find(pattern) then return true end
     end
     return false
+end
+
+-- Primary-stat keys for tooltip parsing (lowercase)
+local STAT_KEYS = { strength = 1, agility = 2, stamina = 3, intellect = 4, spirit = 5 }
+
+-- Sum primary stats from all equipped items' tooltips.
+-- Returns {str, agi, sta, int, spi} totals, or nil if C_TooltipInfo is unavailable.
+SumGearStats = function()
+    if not (C_TooltipInfo and C_TooltipInfo.GetInventoryItem) then return nil end
+    local totals = {0, 0, 0, 0, 0}
+    for _, slot in ipairs(SLOTS) do
+        local slotId = Safe(GetInventorySlotInfo, slot[1])
+        local link = slotId and Safe(GetInventoryItemLink, "player", slotId)
+        if link then
+            local data = Safe(C_TooltipInfo.GetInventoryItem, "player", slotId)
+            if data and data.lines then
+                for li, line in ipairs(data.lines) do
+                    if li > 1 and line.leftText then
+                        local lc = line.leftColor
+                        local skip = lc and IsGrayColor(lc.r, lc.g, lc.b)
+                        if not skip then
+                            local s = StripColors(line.leftText)
+                            if s then
+                                -- "+N StatName" plain stat lines, e.g. "+5 Agility"
+                                local nStr, stat = s:match("^%+(%d+) (%a+)$")
+                                if nStr then
+                                    local idx = STAT_KEYS[stat:lower()]
+                                    if idx then totals[idx] = totals[idx] + tonumber(nStr) end
+                                end
+                                -- Enchant lines, e.g. "Enchanted: Stamina +2 and Armor +16"
+                                if s:find("^Enchanted:") then
+                                    for stat2, nStr2 in s:gmatch("(%a+) %+(%d+)") do
+                                        local idx = STAT_KEYS[stat2:lower()]
+                                        if idx then totals[idx] = totals[idx] + tonumber(nStr2) end
+                                    end
+                                    for nStr2, stat2 in s:gmatch("%+(%d+) (%a+)") do
+                                        local idx = STAT_KEYS[stat2:lower()]
+                                        if idx then totals[idx] = totals[idx] + tonumber(nStr2) end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return totals
 end
 
 -- Hidden tooltip for older clients that lack C_TooltipInfo
@@ -333,8 +559,10 @@ local function BuildGear(lines)
                         if left == "" then left = nil end
                         if right == "" then right = nil end
                         local text = left
-                        if left and right then
+                        if left and right and left ~= right then
                             text = left .. ", " .. right
+                        elseif left and right then
+                            text = left -- identical on both sides; print once
                         elseif right then
                             text = right
                         end
@@ -399,6 +627,51 @@ function GE.BuildExport()
     return table.concat(lines, "\n")
 end
 
+function GE.BuildPrompt()
+    local db = GearExportCharDB or GE_DEFAULTS
+    local _, _, _, buildNum = Safe(GetBuildInfo)
+    local version = buildNum and tostring(buildNum) or "unknown"
+    local zone = Safe(GetRealZoneText) or Safe(GetZoneText) or "Unknown"
+
+    local budgetName = db.budget or GE_DEFAULTS.budget
+    local tier
+    for _, t in ipairs(GE_BUDGET_TIERS) do
+        if t.name == budgetName then tier = t; break end
+    end
+    tier = tier or GE_BUDGET_TIERS[3]
+    local budgetStr
+    if tier.pct == 0 then
+        budgetStr = "Zero (no Auction House)"
+    else
+        budgetStr = string.format("%s (up to %d%% of gold per upgrade)", tier.name, tier.pct)
+    end
+
+    local srcParts = {}
+    local sources = db.sources or GE_DEFAULTS.sources
+    for _, s in ipairs(GE_SOURCE_LABELS) do
+        if sources[s.key] then table.insert(srcParts, s.label) end
+    end
+    local sourcesStr = #srcParts > 0 and table.concat(srcParts, ", ") or "none selected"
+
+    local notes = (db.notes and db.notes ~= "") and db.notes or "None"
+
+    local text = GE_PROMPT
+    local replacements = {
+        ["{GAME_NAME}"]     = GE_GAME_NAME,
+        ["{GAME_VERSION}"]  = version,
+        ["{SOURCES}"]       = sourcesStr,
+        ["{BUDGET}"]        = budgetStr,
+        ["{LOOKAHEAD}"]     = db.lookahead or GE_DEFAULTS.lookahead,
+        ["{SOLO_OR_GROUP}"] = db.playstyle or GE_DEFAULTS.playstyle,
+        ["{ZONE}"]          = zone,
+        ["{NOTES}"]         = notes,
+    }
+    for placeholder, value in pairs(replacements) do
+        text = text:gsub(placeholder, function() return value end)
+    end
+    return text
+end
+
 ------------------------------------------------------------
 -- Export window
 ------------------------------------------------------------
@@ -407,7 +680,7 @@ local exportFrame
 
 local function CreateExportFrame()
     local f = CreateFrame("Frame", "GearExportFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    f:SetSize(620, 520)
+    f:SetSize(620, 700)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -418,66 +691,297 @@ local function CreateExportFrame()
     f:SetClampedToScreen(true)
     if f.SetBackdrop then
         f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
             edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
             tile = true, tileSize = 32, edgeSize = 32,
             insets = { left = 11, right = 12, top = 12, bottom = 11 },
         })
     end
-    table.insert(UISpecialFrames, "GearExportFrame") -- Esc closes it
+    table.insert(UISpecialFrames, "GearExportFrame")
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -18)
+    title:SetPoint("TOP", 0, -16)
     title:SetText("Gear Export")
-
-    local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hint:SetPoint("TOP", title, "BOTTOM", 0, -6)
-    hint:SetText("Click Copy, then press Ctrl+C. Paste into your chat with Ctrl+V.")
 
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -6, -6)
 
+    local activeTab    = "export"
+    local dropdownOpen = nil
+    local TAB_KEYS     = { "about", "prompt", "export" }
+    local TAB_LABELS   = { prompt = "Prompt", export = "Export", about = "About" }
+    local tabBtns      = {}
+
+    local tabDiv = f:CreateTexture(nil, "ARTWORK")
+    tabDiv:SetColorTexture(0.3, 0.3, 0.3, 0.5)
+    tabDiv:SetHeight(1)
+    tabDiv:SetPoint("TOPLEFT",  22, -68)
+    tabDiv:SetPoint("TOPRIGHT", -22, -68)
+
+    -- Options panel (Prompt tab only)
+    local panel = CreateFrame("Frame", nil, f)
+    panel:SetPoint("TOPLEFT",  22, -72)
+    panel:SetPoint("TOPRIGHT", -22, -72)
+    panel:SetHeight(160)
+    panel:Hide()
+
+    local srcHdr = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    srcHdr:SetPoint("TOPLEFT", 2, -2)
+    srcHdr:SetText("Gear Sources")
+
+    f.sourceChecks = {}
+    local colW = 140
+    for idx, src in ipairs(GE_SOURCE_LABELS) do
+        local row = idx <= 4 and 1 or 2
+        local col = (idx - 1) % 4
+        local cb = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+        cb:SetSize(20, 20)
+        cb:SetPoint("TOPLEFT", col * colW, -18 + (row - 1) * (-22))
+        local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+        lbl:SetText(src.label)
+        local key = src.key
+        cb:SetScript("OnClick", function(self)
+            GearExportCharDB = GearExportCharDB or {}
+            GearExportCharDB.sources = GearExportCharDB.sources or {}
+            GearExportCharDB.sources[key] = self:GetChecked() and true or false
+        end)
+        cb.srcKey = key
+        table.insert(f.sourceChecks, cb)
+    end
+
+    local BUDGET_OPTIONS    = { "Zero", "Cheap", "Low", "Mid", "High", "Splurge" }
+    local LOOKAHEAD_OPTIONS = { "Current level", "Next 5 levels", "Next 10 levels" }
+    local PLAYSTYLE_OPTIONS = { "Solo", "Duo", "Group" }
+
+    local function MakeDropdown(parent, options, dbKey, x, y, w)
+        local btn = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+        btn:SetSize(w, 22)
+        btn:SetPoint("TOPLEFT", x, y)
+
+        local function GetVal()
+            local db = GearExportCharDB
+            return (db and db[dbKey]) or GE_DEFAULTS[dbKey]
+        end
+        local function RefreshBtn()
+            btn:SetText(GetVal() .. " v")
+        end
+
+        local popup = CreateFrame("Frame", nil, f, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        popup:SetFrameStrata("FULLSCREEN_DIALOG")
+        popup:SetWidth(w)
+        popup:SetHeight(#options * 20 + 4)
+        popup:Hide()
+        if popup.SetBackdrop then
+            popup:SetBackdrop({
+                bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
+                edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                tile = true, tileSize = 16, edgeSize = 8,
+                insets = { left = 2, right = 2, top = 2, bottom = 2 },
+            })
+        end
+
+        for i, opt in ipairs(options) do
+            local row = CreateFrame("Button", nil, popup)
+            row:SetPoint("TOPLEFT",  2, -(i - 1) * 20 - 2)
+            row:SetPoint("TOPRIGHT", -2, -(i - 1) * 20 - 2)
+            row:SetHeight(20)
+            row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+            local rowLbl = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            rowLbl:SetPoint("LEFT", 4, 0)
+            rowLbl:SetText(opt)
+            local optVal = opt
+            row:SetScript("OnClick", function()
+                GearExportCharDB = GearExportCharDB or {}
+                GearExportCharDB[dbKey] = optVal
+                RefreshBtn()
+                popup:Hide()
+                dropdownOpen = nil
+            end)
+        end
+
+        btn:SetScript("OnClick", function()
+            if dropdownOpen and dropdownOpen ~= popup then
+                dropdownOpen:Hide()
+                dropdownOpen = nil
+            end
+            if popup:IsShown() then
+                popup:Hide()
+                dropdownOpen = nil
+            else
+                popup:ClearAllPoints()
+                popup:SetPoint("TOPLEFT", btn, "BOTTOMLEFT", 0, -2)
+                popup:Show()
+                dropdownOpen = popup
+            end
+        end)
+
+        btn.Refresh = RefreshBtn
+        RefreshBtn()
+        return btn
+    end
+
+    local function AddLabel(parent, text, x, y)
+        local lbl = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("TOPLEFT", x, y)
+        lbl:SetText(text)
+    end
+
+    AddLabel(panel, "AH Budget",  2,   -66)
+    f.budgetBtn    = MakeDropdown(panel, BUDGET_OPTIONS,    "budget",    70,  -70, 120)
+    AddLabel(panel, "Look ahead", 240, -66)
+    f.lookaheadBtn = MakeDropdown(panel, LOOKAHEAD_OPTIONS, "lookahead", 310, -70, 150)
+    AddLabel(panel, "Play style", 2,   -96)
+    f.playstyleBtn = MakeDropdown(panel, PLAYSTYLE_OPTIONS, "playstyle", 70, -100, 100)
+    AddLabel(panel, "Notes", 2, -126)
+
+    local notesBox = CreateFrame("EditBox", nil, panel, "InputBoxTemplate")
+    notesBox:SetPoint("TOPLEFT",  50, -122)
+    notesBox:SetPoint("TOPRIGHT",  0, -122)
+    notesBox:SetHeight(22)
+    notesBox:SetMaxLetters(500)
+    notesBox:SetAutoFocus(false)
+    notesBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    notesBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    notesBox:SetScript("OnEditFocusLost", function(self)
+        GearExportCharDB = GearExportCharDB or {}
+        GearExportCharDB.notes = self:GetText()
+    end)
+    f.notesBox = notesBox
+
+    f.RefreshPanel = function()
+        local db = GearExportCharDB or GE_DEFAULTS
+        local sources = db.sources or GE_DEFAULTS.sources
+        for _, cb in ipairs(f.sourceChecks) do
+            cb:SetChecked(sources[cb.srcKey] == true)
+        end
+        f.budgetBtn.Refresh()
+        f.lookaheadBtn.Refresh()
+        f.playstyleBtn.Refresh()
+        f.notesBox:SetText(db.notes or "")
+    end
+
     local scroll = CreateFrame("ScrollFrame", "GearExportScrollFrame", f, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 22, -60)
+    scroll:SetPoint("TOPLEFT",    22, -72)
     scroll:SetPoint("BOTTOMRIGHT", -40, 56)
 
     local edit = CreateFrame("EditBox", "GearExportEditBox", scroll)
     edit:SetMultiLine(true)
-    edit:SetMaxLetters(0) -- no character limit
+    edit:SetMaxLetters(0)
     edit:SetAutoFocus(false)
     edit:SetFontObject(ChatFontNormal)
     edit:SetSize(550, 400)
     edit:SetScript("OnEscapePressed", function() f:Hide() end)
-    -- Keep the text read-only: if you type in it, it snaps back
+    edit:SetScript("OnKeyDown", function(self, key)
+        if key == "C" and IsControlKeyDown() then
+            f.status:SetText("Copied!")
+            C_Timer.After(2, function()
+                if f.activeText then
+                    f.status:SetText(string.format("%d characters", #f.activeText))
+                end
+            end)
+        end
+    end)
     edit:SetScript("OnTextChanged", function(self, userInput)
-        if userInput and f.exportText then
-            self:SetText(f.exportText)
+        if userInput and f.activeText then
+            self:SetText(f.activeText)
             self:HighlightText()
         end
     end)
     scroll:SetScrollChild(edit)
-    f.edit = edit
+    f.edit   = edit
     f.scroll = scroll
 
     local status = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     status:SetPoint("BOTTOMLEFT", 24, 22)
     f.status = status
 
-    local copy = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    copy:SetSize(110, 24)
-    copy:SetPoint("BOTTOMRIGHT", -22, 18)
-    copy:SetText("Copy")
-    copy:SetScript("OnClick", function()
+    local btmDiv = f:CreateTexture(nil, "ARTWORK")
+    btmDiv:SetColorTexture(0.3, 0.3, 0.3, 0.5)
+    btmDiv:SetHeight(1)
+    btmDiv:SetPoint("BOTTOMLEFT",  22, 50)
+    btmDiv:SetPoint("BOTTOMRIGHT", -22, 50)
+
+    local btnSelectAll = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnSelectAll:SetSize(100, 24)
+    btnSelectAll:SetPoint("BOTTOMRIGHT", -22, 18)
+    btnSelectAll:SetText("Select All")
+    btnSelectAll:SetScript("OnClick", function()
         edit:SetFocus()
         edit:HighlightText()
-        status:SetText("Text selected; press Ctrl+C now.")
     end)
 
-    local refresh = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    refresh:SetSize(110, 24)
-    refresh:SetPoint("RIGHT", copy, "LEFT", -8, 0)
-    refresh:SetText("Refresh")
-    refresh:SetScript("OnClick", function() GE.ShowExport() end)
+    local btnRefresh = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    btnRefresh:SetSize(90, 24)
+    btnRefresh:SetPoint("RIGHT", btnSelectAll, "LEFT", -8, 0)
+    btnRefresh:SetText("Refresh")
+
+    local function SetTab(name, refresh)
+        activeTab = name
+        if f.notesBox then
+            GearExportCharDB = GearExportCharDB or {}
+            GearExportCharDB.notes = f.notesBox:GetText()
+        end
+        if dropdownOpen then
+            dropdownOpen:Hide()
+            dropdownOpen = nil
+        end
+        if name == "prompt" then
+            panel:Show()
+        else
+            panel:Hide()
+        end
+        scroll:ClearAllPoints()
+        if name == "prompt" then
+            scroll:SetPoint("TOPLEFT", 22, -246)
+        else
+            scroll:SetPoint("TOPLEFT", 22, -72)
+        end
+        scroll:SetPoint("BOTTOMRIGHT", -40, 56)
+        for _, key in ipairs(TAB_KEYS) do
+            if tabBtns[key] then
+                if key == name then
+                    tabBtns[key]:SetText("|cffffd100" .. TAB_LABELS[key] .. "|r")
+                else
+                    tabBtns[key]:SetText(TAB_LABELS[key])
+                end
+            end
+        end
+        local text
+        if name == "prompt" then
+            text = refresh and GE.BuildPrompt() or ""
+        elseif name == "export" then
+            text = GE.BuildExport()
+        else
+            text = GE_ABOUT
+        end
+        f.activeText = text
+        edit:SetText(text)
+        edit:SetFocus()
+        edit:HighlightText()
+        scroll:SetVerticalScroll(0)
+        status:SetText(string.format("%d characters", #text))
+    end
+
+    f.SetTab = SetTab
+    btnRefresh:SetScript("OnClick", function() SetTab(activeTab, true) end)
+
+    for i, key in ipairs(TAB_KEYS) do
+        local tb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        tb:SetSize(90, 24)
+        tb:SetPoint("TOPLEFT", 22 + (i - 1) * 98, -40)
+        tb:SetText(TAB_LABELS[key])
+        local k = key
+        tb:SetScript("OnClick", function() SetTab(k) end)
+        tabBtns[key] = tb
+    end
+
+    f:SetScript("OnHide", function()
+        if dropdownOpen then
+            dropdownOpen:Hide()
+            dropdownOpen = nil
+        end
+    end)
 
     f:Hide()
     return f
@@ -489,15 +993,9 @@ function GE.ShowExport()
         return
     end
     exportFrame = exportFrame or CreateExportFrame()
-    local text = GE.BuildExport()
-    exportFrame.exportText = text
-    exportFrame.edit:SetText(text)
-    exportFrame.status:SetText(string.format("%d characters", #text))
+    exportFrame.RefreshPanel()
     exportFrame:Show()
-    exportFrame.edit:SetFocus()
-    exportFrame.edit:SetCursorPosition(0)
-    exportFrame.edit:HighlightText()
-    exportFrame.scroll:SetVerticalScroll(0)
+    exportFrame.SetTab("about")
 end
 
 function GE.ToggleExport()
@@ -536,10 +1034,9 @@ local function CreateMinimapButton()
     bg:SetPoint("TOPLEFT", 7, -5)
 
     local icon = b:CreateTexture(nil, "ARTWORK")
-    icon:SetTexture("Interface\\Icons\\INV_Chest_Chain_05")
-    icon:SetSize(17, 17)
-    icon:SetPoint("TOPLEFT", 7, -6)
-    icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
+    icon:SetTexture("Interface\\AddOns\\GearExport\\icon")
+    icon:SetSize(20, 20)
+    icon:SetPoint("CENTER", b, "CENTER")
 
     local border = b:CreateTexture(nil, "OVERLAY")
     border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
@@ -583,6 +1080,17 @@ loader:RegisterEvent("ADDON_LOADED")
 loader:SetScript("OnEvent", function(self, event, name)
     if name ~= ADDON_NAME then return end
     GearExportDB = GearExportDB or {}
+    GearExportCharDB = GearExportCharDB or {}
+    if not GearExportCharDB.sources then
+        GearExportCharDB.sources = {}
+        for k, v in pairs(GE_DEFAULTS.sources) do
+            GearExportCharDB.sources[k] = v
+        end
+    end
+    GearExportCharDB.budget    = GearExportCharDB.budget    or GE_DEFAULTS.budget
+    GearExportCharDB.lookahead = GearExportCharDB.lookahead or GE_DEFAULTS.lookahead
+    GearExportCharDB.playstyle = GearExportCharDB.playstyle or GE_DEFAULTS.playstyle
+    if GearExportCharDB.notes == nil then GearExportCharDB.notes = "" end
     CreateMinimapButton()
     self:UnregisterEvent("ADDON_LOADED")
 end)
