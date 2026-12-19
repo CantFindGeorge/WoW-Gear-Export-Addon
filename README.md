@@ -121,7 +121,7 @@ A talents section is planned once Blizzard makes the talent tree API available t
 
 ## Support
 
-Bug reports and feature ideas: GITHUB_URL
+Bug reports and feature ideas: [https://github.com/CantFindGeorge/WoW-Gear-Export-Addon](https://github.com/CantFindGeorge/WoW-Gear-Export-Addon)
 
 ## About
 
