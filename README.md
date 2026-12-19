@@ -125,7 +125,11 @@ Bug reports and feature ideas: [https://github.com/CantFindGeorge/WoW-Gear-Expor
 
 ## About
 
-Gear Export was vibe coded with Claude (Anthropic's AI): the code, logo and docs were written with Claude's help and tested in game by the author.
+This addon was built entirely through vibe coding with Claude (Anthropic's AI). That means the author did not write the Lua, Python or docs by hand; instead, every part of the project was built section by section in conversation with Claude. The author directed what to build, made every design decision, shot down ideas that did not fit, and did all the in-game testing.
+
+The workflow looked like this: start with a goal, talk through the approach, let Claude write the code, test it in game, report back what worked or broke, and repeat. Features like the unbuffed stat calculation, the AI prompt generator and the tab layout all went through multiple rounds of this before they felt right. The logo was designed the same way - concept described in words, options generated, one chosen, refined.
+
+This is an honest attempt to show what vibe coding can produce when the human stays in the loop on every decision. The code is Claude's; the addon is the author's.
 
 ## License
 
